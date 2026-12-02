@@ -193,6 +193,12 @@ async def test_platform_lands_in_tech_stack():
     ("User-agent: GPTBot\nDisallow: /\n\nUser-agent: *\nDisallow:", "googlebot", False),
     ("User-agent: Googlebot\nAllow: /\n\nUser-agent: *\nDisallow: /", "googlebot", False),
     ("", "googlebot", False),
+    # CDN-managed rules prepended to the site's own file: the two `*` groups
+    # merge, Allow: / ties Disallow: / and wins — the site is crawlable.
+    ("User-agent: *\nContent-Signal: search=yes,ai-train=no\nAllow: /\n\n"
+     "User-agent: GPTBot\nDisallow: /\n\nUser-agent: *\nDisallow: /", "googlebot", False),
+    ("User-agent: *\nAllow: /\n\nUser-agent: GPTBot\nDisallow: /\n\n"
+     "User-agent: *\nDisallow: /", "gptbot", True),
 ])
 def test_robots_full_block(robots, agent, blocked):
     assert robots_full_block(robots, agent)[0] is blocked

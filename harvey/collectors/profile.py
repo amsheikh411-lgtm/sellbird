@@ -149,11 +149,17 @@ def robots_full_block(robots_txt: str, agent: str) -> tuple[bool, str]:
     chosen = [g for g in groups if any(a != "*" and a in agent for a in g[0])]
     if not chosen:
         chosen = [g for g in groups if "*" in g[0]]
-    for names, group_rules in chosen:
-        full = any(k == "disallow" and v == "/" for k, v in group_rules)
-        partial_allow = any(k == "allow" and v not in ("",) for k, v in group_rules)
-        if full and not partial_allow:
-            return True, f"User-agent: {', '.join(names)} / Disallow: /"
+    # Groups naming the same agent are MERGED (RFC 9309) — a file can say
+    # `User-agent: * / Allow: /` near the top and `User-agent: * /
+    # Disallow: /` at the bottom (CDN-managed robots.txt prepended to the
+    # site's own), and on a tie Allow wins. Judging each group alone calls
+    # that site blocked when crawlers treat it as open.
+    names = sorted({n for g in chosen for n in g[0]})
+    merged = [rule for g in chosen for rule in g[1]]
+    full = any(k == "disallow" and v == "/" for k, v in merged)
+    any_allow = any(k == "allow" and v for k, v in merged)
+    if full and not any_allow:
+        return True, f"User-agent: {', '.join(names)} / Disallow: /"
     return False, ""
 
 TEAM_PATHS = ("/team", "/about", "/about-us", "/our-team", "/staff",
