@@ -510,7 +510,7 @@ async def test_overpass_throttling_is_an_error_not_an_empty_market(monkeypatch):
         async with _client(handler) as client:
             await provider.fetch(client, {}, D.DiscoveryQuery(
                 term="roofer", coordinate="39.7,-104.9,40"))
-    assert seen == list(D.OpenStreetMap.ENDPOINTS), "every mirror should be tried"
+    assert seen == list(D.OpenStreetMap.ENDPOINTS) * D.OpenStreetMap.ROUNDS,         "every mirror should be tried, every round"
 
 
 @pytest.mark.asyncio

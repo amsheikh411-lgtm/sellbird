@@ -522,8 +522,10 @@ def cmd_discover(args):
 
         # Semicolons, not commas: "Denver, CO" is one city, not two.
         cities = [c.strip() for c in args.city.split(";") if c.strip()] or None
+        terms = [t.strip() for t in args.terms.split(";") if t.strip()] or None
         queries = build_queries(config, cities=cities,
-                                depth=args.depth, limit=args.limit)
+                                depth=args.depth, limit=args.limit,
+                                provider=args.provider, terms=terms)
 
         report = await run_discovery(state, config, args.provider, queries,
                                      max_spend=args.max_spend, dry_run=True)
@@ -757,6 +759,10 @@ def main():
     sub.add_argument("--city", default="",
                      help='Semicolon-separated cities, e.g. "Denver, CO;Dallas, TX" '
                           '(default: icp.geography)')
+    sub.add_argument("--terms", default="",
+                     help='Semicolon-separated search terms for this run, e.g. '
+                          '"roofing;plumbing" (default: icp.discovery_terms for the '
+                          'provider, else icp.industries). Does not change your ICP.')
     sub.add_argument("--depth", type=int, default=30,
                      help="SERP depth (default: 30 — depth 100 costs 10x since Sept 2025)")
     sub.add_argument("--limit", type=int, default=100,

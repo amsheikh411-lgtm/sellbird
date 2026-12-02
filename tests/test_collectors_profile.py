@@ -33,7 +33,8 @@ def test_agency_detected_from_strong_credit():
       Powered by <a href="https://rcmdigital.com">RCM Digital</a></p></footer>"""
     got = collector().detect_agency(html, "acmeroofing.com")
     assert got is not None
-    name, conf, url = got
+    name, conf, url, evidence = got
+    assert "Powered by" in evidence
     assert "RCM" in name and conf == 0.9 and "rcmdigital" in url
 
 

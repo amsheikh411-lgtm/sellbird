@@ -483,7 +483,16 @@ class OpenStreetMap(DiscoveryProvider):
     )
     # Overpass etiquette for a shipped tool: modest volume, no parallelism.
     MIN_INTERVAL = 2.0
-    BACKOFF = 5.0
+    BACKOFF = 5.0           # first wait; doubles each round (5s, 10s, 20s)
+    MAX_BACKOFF = 60.0
+    ROUNDS = 3              # passes over the whole mirror list per query
+    # Statuses that mean "overloaded or briefly down", worth another try.
+    # 502/503 come from the gateway in front of overpass-api.de when it is
+    # saturated; the old code treated them as fatal and never tried a mirror.
+    RETRYABLE = (429, 500, 502, 503, 504)
+    # Map data barely moves. Caching a successful answer means a re-run (or a
+    # re-run after half the queries failed) doesn't re-ask the volunteers.
+    CACHE_TTL_HOURS = 72
 
     # A friendly term maps to the OSM tags that actually carry those businesses.
     TAG_MAP = {
@@ -514,6 +523,99 @@ class OpenStreetMap(DiscoveryProvider):
                 return tags
         return []
 
+    @classmethod
+    def _cache_path(cls, body: str):
+        import hashlib
+        from harvey.paths import PROJECT_ROOT
+        key = hashlib.sha256(body.encode()).hexdigest()[:24]
+        return PROJECT_ROOT / "data" / "cache" / "overpass" / f"{key}.json"
+
+    def _cached(self, body: str) -> list | None:
+        import json
+        import time
+        if self.CACHE_TTL_HOURS <= 0:
+            return None
+        path = self._cache_path(body)
+        try:
+            if time.time() - path.stat().st_mtime > self.CACHE_TTL_HOURS * 3600:
+                return None
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+
+    def _store(self, body: str, elements: list) -> None:
+        import json
+        if self.CACHE_TTL_HOURS <= 0:
+            return
+        path = self._cache_path(body)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(elements), encoding="utf-8")
+        except OSError as e:
+            logger.debug("osm: cache write failed: %s", e)
+
+    async def _query(self, client, body: str) -> list:
+        """Run one Overpass query: cache, then mirrors with exponential backoff.
+
+        Overpass is a free volunteer service that 429s/502s/504s readily under
+        load. Walk every mirror, back off (honouring Retry-After), repeat a few
+        rounds, then RAISE: returning [] would make a throttled run look
+        exactly like a market with no businesses in it.
+        """
+        import random as _random
+
+        cached = self._cached(body)
+        if cached is not None:
+            logger.info("osm: served from cache (%d elements)", len(cached))
+            return cached
+
+        headers = {"User-Agent": "Harvey/0.1 (open-source sales agent; "
+                                 "github.com/ethanplusai/harvey)"}
+        failures: list[str] = []
+        delay = self.BACKOFF
+        for rnd in range(self.ROUNDS):
+            for endpoint in self.ENDPOINTS:
+                try:
+                    r = await client.post(endpoint, content=body.encode(),
+                                          headers=headers)
+                except httpx.HTTPError as e:
+                    failures.append(f"{endpoint.split('/')[2]}: {type(e).__name__}")
+                    logger.warning("osm: %s unreachable (%s)", endpoint, e)
+                    continue
+                if r.status_code == 200:
+                    try:
+                        payload = r.json()
+                    except ValueError:
+                        failures.append(f"{endpoint.split('/')[2]}: non-JSON reply")
+                        continue
+                    # Overpass reports its own timeouts inside a 200.
+                    remark = str(payload.get("remark") or "")
+                    if "timed out" in remark or "out of memory" in remark:
+                        failures.append(f"{endpoint.split('/')[2]}: {remark[:80]}")
+                        continue
+                    elements = payload.get("elements") or []
+                    self._store(body, elements)
+                    return elements
+                failures.append(f"{endpoint.split('/')[2]}: HTTP {r.status_code}")
+                if r.status_code not in self.RETRYABLE:
+                    r.raise_for_status()  # a real error (bad query), not load
+                logger.warning("osm: %s returned %s — trying the next mirror",
+                               endpoint, r.status_code)
+                retry_after = r.headers.get("retry-after", "")
+                if retry_after.isdigit():
+                    delay = max(delay, min(float(retry_after), self.MAX_BACKOFF))
+            if rnd < self.ROUNDS - 1:
+                wait = min(delay, self.MAX_BACKOFF) * (1 + _random.uniform(0, 0.25))
+                logger.info("osm: all mirrors busy, round %d/%d — waiting %.0fs",
+                            rnd + 1, self.ROUNDS, wait)
+                await asyncio.sleep(wait)
+                delay *= 2
+        raise RuntimeError(
+            f"Every public Overpass mirror is throttling or down after {self.ROUNDS} rounds "
+            f"({'; '.join(failures[-len(self.ENDPOINTS):])}). This is free volunteer "
+            "infrastructure — wait and re-run (successful queries are cached), "
+            "or use a paid provider for bulk work.")
+
     async def fetch(self, client, env, query):
         if not query.coordinate:
             logger.warning("osm: no coordinate for %r — Overpass needs a "
@@ -534,36 +636,10 @@ class OpenStreetMap(DiscoveryProvider):
         )
         body = f"[out:json][timeout:40];({clauses});out center {query.limit};"
 
-        # Overpass is a free volunteer service and 429s/504s readily under
-        # load. Walk the mirrors, then RAISE: returning [] would make a
-        # throttled run look exactly like a market with no businesses in it.
-        headers = {"User-Agent": "Harvey/0.1 (open-source sales agent; "
-                                 "github.com/ethanplusai/harvey)"}
-        r = None
-        for i, endpoint in enumerate(self.ENDPOINTS):
-            if i:
-                await asyncio.sleep(self.BACKOFF)
-            try:
-                r = await client.post(endpoint, content=body.encode(),
-                                      headers=headers)
-            except httpx.HTTPError as e:
-                logger.warning("osm: %s unreachable (%s)", endpoint, e)
-                continue
-            if r.status_code not in (429, 504):
-                break
-            logger.warning("osm: %s is throttling (%s) — trying the next mirror",
-                           endpoint, r.status_code)
-        else:
-            raise RuntimeError(
-                "Every public Overpass mirror is throttling right now. This is "
-                "free volunteer infrastructure — wait a few minutes and re-run, "
-                "or use a paid provider for bulk work.")
-        if r is None:
-            raise RuntimeError("Could not reach any Overpass mirror.")
-        r.raise_for_status()
+        elements = await self._query(client, body)
 
         out = []
-        for el in r.json().get("elements") or []:
+        for el in elements:
             tags = el.get("tags") or {}
             name = tags.get("name") or ""
             if not name:
@@ -659,15 +735,19 @@ class DiscoveryReport:
 
 
 def build_queries(config, cities: list[str] | None = None,
-                  depth: int = 30, limit: int = 100) -> list[DiscoveryQuery]:
+                  depth: int = 30, limit: int = 100, provider: str = "",
+                  terms: list[str] | None = None) -> list[DiscoveryQuery]:
     """Turn the configured ICP into a concrete query list.
 
-    One query per (industry x city). Coordinates come from
-    ``icp.geo_coordinates`` when present, because listings providers need a
-    radius, not a place name.
+    One query per (search term x city). Search terms come from, in order:
+    an explicit ``terms`` list, ``icp.discovery_terms[provider]``, then
+    ``icp.industries``. Coordinates come from ``icp.geo_coordinates`` when
+    present, because listings providers need a radius, not a place name.
     """
     icp = config.icp
-    terms = list(icp.industries) or [config.product.name]
+    per_provider = (getattr(icp, "discovery_terms", {}) or {}).get(provider) or []
+    terms = (list(terms or []) or list(per_provider) or list(icp.industries)
+             or [config.product.name])
     places = cities if cities is not None else list(icp.geography) or [""]
     coords = getattr(icp, "geo_coordinates", {}) or {}
 
@@ -706,7 +786,7 @@ async def run_discovery(
     if provider is None:
         raise ValueError(f"unknown discovery provider: {provider_key!r}")
 
-    queries = queries or build_queries(config)
+    queries = queries or build_queries(config, provider=provider_key)
     if provider.kind == "listings":
         queries = await resolve_coordinates(state, queries)
     report = DiscoveryReport(provider=provider_key, queries=len(queries))
@@ -839,22 +919,35 @@ def _observations(biz: Business, company_id: str, confirmed: set[str],
     """Every fact this business gave us, as rows — and only the confirmed ones."""
     rows: list[dict] = []
 
-    def add(code, *, num=None, text="", conf=1.0):
+    src = PROVIDERS[biz.provider].label if biz.provider in PROVIDERS else biz.provider
+
+    def add(code, *, num=None, text="", conf=1.0, verification="VERIFIED",
+            evidence=""):
         if code in confirmed:
             rows.append({
                 "company_id": company_id, "signal_code": code,
                 "collector": "discover", "value_num": num, "value_text": text,
                 "confidence": conf, "evidence_url": biz.source_url,
-                "run_id": run_id,
+                "run_id": run_id, "verification": verification,
+                "evidence": evidence or f"Reported by {src} for this listing",
             })
 
     add("FOUND_IN_SERP", text=biz.provider)
     if biz.rank is not None:
         add("SERP_RANK", num=float(biz.rank))
     if biz.has_website is False:
-        add("NO_WEBSITE", num=1.0)
+        if biz.provider == "osm":
+            # OpenStreetMap is volunteer-mapped: a missing `website` tag means
+            # nobody added one, not that the business has no site. Recording
+            # that as NO_WEBSITE would turn missing data into a sales claim.
+            add("NO_WEBSITE", num=None, conf=0.0, verification="UNAVAILABLE",
+                evidence="The OpenStreetMap record has no website tag. That is "
+                         "not evidence the business has no website.")
+        else:
+            add("NO_WEBSITE", num=1.0, conf=0.8,
+                evidence=f"{src} lists this business with no website")
     if biz.is_claimed is False:
-        add("UNCLAIMED_LISTING", num=1.0)
+        add("UNCLAIMED_LISTING", num=1.0, conf=0.8)
     if biz.rating is not None:
         add("REVIEW_RATING", num=float(biz.rating))
     if biz.review_count is not None:

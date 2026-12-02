@@ -39,6 +39,30 @@ _NON_RETRYABLE_PATTERNS = (
 )
 
 
+def _claude_executable() -> str:
+    """Path to a directly runnable Claude CLI.
+
+    On Windows, npm installs ``claude`` as a ``claude.cmd`` shim. CreateProcess
+    can't run a bare ``claude`` that resolves to it, and launching the shim
+    would route the prompt (untrusted text) through cmd.exe's parser. So when
+    the CLI resolves to a batch shim, use the ``claude.exe`` it wraps instead.
+    """
+    import os
+    import shutil
+
+    found = shutil.which("claude")
+    if not found or os.name != "nt":
+        return found or "claude"
+    if Path(found).suffix.lower() in (".cmd", ".bat"):
+        exe = (Path(found).parent / "node_modules" / "@anthropic-ai"
+               / "claude-code" / "bin" / "claude.exe")
+        if exe.is_file():
+            return str(exe)
+        # Never hand a batch shim to CreateProcess; fail as "not found".
+        return "claude"
+    return found
+
+
 PROVIDER_LABELS = {"claude": "Claude", "codex": "Codex"}
 
 # Settings key holding the brain's last health transition, for `harvey
@@ -246,7 +270,7 @@ class Brain:
         # Windows caps a command line at ~32k chars and surfaces the overflow
         # as FileNotFoundError (WinError 206), so long prompts go via stdin.
         prompt_via_stdin = len(prompt) > _MAX_ARGV_PROMPT_CHARS
-        cmd = ["claude", "-p"]
+        cmd = [_claude_executable(), "-p"]
         if not prompt_via_stdin:
             cmd.append(prompt)
         cmd += [

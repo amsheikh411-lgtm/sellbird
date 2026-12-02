@@ -98,6 +98,63 @@ BOOKING_HINTS = (r"calendly\.com", r"acuityscheduling", r"schedulicity",
 
 AI_CRAWLERS = ("gptbot", "google-extended", "ccbot", "anthropic-ai", "claudebot",
                "perplexitybot", "bytespider")
+SEARCH_CRAWLERS = ("googlebot", "bingbot")
+
+# Software vendors whose bundled website product puts a "Developed by X"
+# credit in the footer. They build the site, but they are a platform the
+# business subscribes to, not an agency you displace — calling one an
+# "incumbent agency" in an email is exactly the wrong incumbent.
+PLATFORM_VENDORS = {
+    "buildertrend": "Buildertrend Websites (construction-software vendor)",
+    "housecallpro": "Housecall Pro (field-service software)",
+    "getjobber": "Jobber (field-service software)",
+    "servicetitan": "ServiceTitan (field-service software)",
+    "contractorsites": "ContractorSites (website platform)",
+}
+
+# A blog that hasn't published in this long counts as abandoned.
+BLOG_STALE_DAYS = 180
+BLOG_URL_HINT = re.compile(r"/(blog|news|articles?|posts?|insights|resources)/", re.I)
+
+
+def robots_full_block(robots_txt: str, agent: str) -> tuple[bool, str]:
+    """Is ``agent`` blocked from the WHOLE site? Returns (blocked, evidence).
+
+    Follows how crawlers actually read robots.txt: rules belong to the group
+    of User-agent lines above them, a crawler obeys the most specific group
+    naming it and only falls back to ``*`` when none does, and only
+    ``Disallow: /`` (exactly) blocks the whole site — ``Disallow: /wp-admin/``
+    does not. An ``Allow:`` in the same group means the block is partial.
+    """
+    groups: list[tuple[list[str], list[tuple[str, str]]]] = []
+    agents: list[str] = []
+    rules: list[tuple[str, str]] = []
+    for raw in robots_txt.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if ":" not in line:
+            continue
+        key, value = (p.strip() for p in line.split(":", 1))
+        key = key.lower()
+        if key == "user-agent":
+            if rules:  # a User-agent after rules starts a new group
+                groups.append((agents, rules))
+                agents, rules = [], []
+            agents.append(value.lower())
+        elif key in ("allow", "disallow") and agents:
+            rules.append((key, value))
+    if agents:
+        groups.append((agents, rules))
+
+    agent = agent.lower()
+    chosen = [g for g in groups if any(a != "*" and a in agent for a in g[0])]
+    if not chosen:
+        chosen = [g for g in groups if "*" in g[0]]
+    for names, group_rules in chosen:
+        full = any(k == "disallow" and v == "/" for k, v in group_rules)
+        partial_allow = any(k == "allow" and v not in ("",) for k, v in group_rules)
+        if full and not partial_allow:
+            return True, f"User-agent: {', '.join(names)} / Disallow: /"
+    return False, ""
 
 TEAM_PATHS = ("/team", "/about", "/about-us", "/our-team", "/staff",
               "/leadership", "/meet-the-team", "/company/team")
@@ -194,17 +251,22 @@ class ProfileCollector:
             await self._client.aclose()
 
     async def _get(self, url: str) -> str:
+        return (await self._get_status(url))[1]
+
+    async def _get_status(self, url: str) -> tuple[int, str]:
+        """(status, text). Status 0 means the request itself failed — which
+        is "could not check", not "nothing there"."""
         try:
             resp = await self._client.get(url)
         except (httpx.HTTPError, ValueError) as e:
             logger.debug(f"fetch failed {url}: {e}")
-            return ""
+            return 0, ""
         if resp.status_code != 200:
-            return ""
+            return resp.status_code, ""
         ctype = resp.headers.get("content-type", "")
         if "html" not in ctype and "xml" not in ctype and "text" not in ctype:
-            return ""
-        return resp.text
+            return resp.status_code, ""
+        return resp.status_code, resp.text
 
     async def _resolve_site(self, domain: str) -> tuple[str, str]:
         """Return (working base url, homepage html), or ("", "") if none work.
@@ -250,6 +312,8 @@ class ProfileCollector:
                 continue
             if any(b in href.lower() or b in host for b in BENIGN_HOSTS):
                 continue
+            if any(v in host for v in PLATFORM_VENDORS):
+                continue  # a software platform, not an agency (see detect_platform)
             if not anchor or len(anchor) > 80:
                 continue
 
@@ -265,8 +329,23 @@ class ProfileCollector:
             else:
                 conf = 0.35  # a bare link — do not record
             if conf >= RECORD_FLOOR and (best is None or conf > best[1]):
-                best = (anchor[:80], conf, href)
+                snippet = re.sub(r"\s+", " ", blob).strip()[-160:]
+                best = (anchor[:80], conf, href, snippet)
         return best
+
+    def detect_platform(self, html: str) -> tuple[str, str, str] | None:
+        """A software vendor's website product credited in the page:
+        (vendor label, href, evidence snippet)."""
+        cleaned = _strip_code(html)
+        for link in re.finditer(r'(?is)<a\b[^>]*href=["\']([^"\']+)["\'][^>]*>(.*?)</a>', cleaned):
+            href = link.group(1)
+            host = (urlparse(href).netloc or "").lower()
+            for needle, label in PLATFORM_VENDORS.items():
+                if needle in host:
+                    start = max(0, link.start() - 120)
+                    ctx = re.sub(r"(?s)<[^>]+>", " ", cleaned[start:link.end()])
+                    return label, href, re.sub(r"\s+", " ", ctx).strip()[-160:]
+        return None
 
     def detect_tech(self, html: str) -> list[str]:
         found = []
@@ -278,6 +357,15 @@ class ProfileCollector:
     @staticmethod
     def _any(html: str, patterns) -> bool:
         return any(re.search(p, html, re.I) for p in patterns)
+
+    @staticmethod
+    def _match(html: str, patterns) -> str:
+        """The first matching snippet (with a little context), or ''."""
+        for p in patterns:
+            m = re.search(p, html, re.I)
+            if m:
+                return html[max(0, m.start() - 30):m.end() + 30].replace("\n", " ")
+        return ""
 
     def detect_people(self, html: str) -> list[dict]:
         """Names + titles from a team page. Conservative on purpose."""
@@ -340,18 +428,58 @@ class ProfileCollector:
 
     # ── the stage itself ──
 
-    async def profile_company(self, company_id: str, domain: str) -> list[dict]:
+    @staticmethod
+    def site_mentions_business(html: str, name: str) -> bool | None:
+        """Does this page belong to the business? None when there's no name to test.
+
+        A listing's domain can lapse and be taken over (one real HVAC listing's
+        domain now serves a gambling spam page). Signals read from someone else's
+        page must not be attributed to the business, so a page that never
+        mentions the business's distinctive name words is treated as foreign.
+        """
+        stop = {"inc", "llc", "ltd", "the", "and", "services", "service", "company",
+                "co", "limited", "partnership", "corp", "group"}
+        words = [w for w in re.findall(r"[a-z0-9']+", (name or "").lower())
+                 if len(w) > 2 and w not in stop]
+        if not words:
+            return None
+        text = _text(html).lower()
+        found = sum(1 for w in words if w in text)
+        return found >= max(1, len(words) - 1)
+
+    async def profile_company(self, company_id: str, domain: str,
+                              name: str = "") -> list[dict]:
         """Collect every confirmed profile signal for one business."""
+        obs = await self._profile_company(company_id, domain)
+        if name and obs and getattr(self, "_last_home", ""):
+            if self.site_mentions_business(self._last_home, name) is False:
+                for o in obs:
+                    o["verification"] = "UNCERTAIN"
+                    o["confidence"] = min(float(o.get("confidence") or 0), 0.3)
+                    o["evidence"] = (f"SITE IDENTITY UNCONFIRMED: the page at this domain "
+                                     f"never mentions '{name}' — it may no longer belong to "
+                                     f"the business. " + (o.get("evidence") or ""))[:500]
+        return obs
+
+    async def _profile_company(self, company_id: str, domain: str) -> list[dict]:
         obs: list[dict] = []
+        self._last_home = ""
         domain = domain.lower().replace("www.", "").strip("/")
 
-        def add(code, *, num=None, text="", conf=1.0, url=""):
+        def add(code, *, num=None, text="", conf=1.0, url="", verification="",
+                evidence=""):
+            """Record one fact. Every row says how it was established:
+            VERIFIED (seen directly, evidence attached), UNCERTAIN (inferred,
+            usually "not found on the pages checked"), or UNAVAILABLE (could
+            not be checked — never counted as a positive signal)."""
             if not self.wants(code):
                 return
             obs.append({
                 "signal_code": code, "company_id": company_id, "collector": "profile",
                 "value_num": num, "value_text": text, "confidence": conf,
                 "evidence_url": url or site,
+                "verification": verification or ("VERIFIED" if conf >= 0.75 else "UNCERTAIN"),
+                "evidence": evidence,
             })
 
         site, home = await self._resolve_site(domain)
@@ -359,67 +487,109 @@ class ProfileCollector:
             # A failure IS an observation — silent failures look like clean results.
             logger.info(f"profile: {domain} unreachable")
             return obs
+        self._last_home = home
 
-        # Ads (they are spending TODAY — the strongest budget signal here)
-        add("RUNNING_GOOGLE_ADS", num=1 if self._any(home, GOOGLE_ADS) else 0)
-        add("RUNNING_META_ADS", num=1 if self._any(home, META_PIXEL) else 0)
+        has_gtm = bool(re.search(r"googletagmanager\.com/gtm\.js", home, re.I))
+        hidden_note = (" Tag Manager is installed, so tags it loads at runtime are "
+                       "invisible to an HTML check." if has_gtm else "")
+
+        # Ad tags. A tag proves the business has wired up that ad platform;
+        # it does not prove a campaign is live today. And "not in the
+        # homepage HTML" is not "not advertising" — so absence is UNCERTAIN.
+        for code, patterns, what in (
+            ("RUNNING_GOOGLE_ADS", GOOGLE_ADS, "Google Ads conversion tag"),
+            ("RUNNING_META_ADS", META_PIXEL, "Meta (Facebook) pixel"),
+        ):
+            hit = self._match(home, patterns)
+            if hit:
+                add(code, num=1, conf=0.8, verification="VERIFIED",
+                    text=f"{what} installed",
+                    evidence=f"{what} found in homepage HTML: …{hit}… "
+                             "(tag present; does not prove a campaign is live)")
+            else:
+                add(code, num=0, conf=0.5, verification="UNCERTAIN",
+                    evidence=f"No {what} in homepage HTML.{hidden_note}")
 
         # Platform + tooling
         tech = self.detect_tech(home)
+        platform = self.detect_platform(home)
+        if platform:
+            tech = sorted(set(tech) | {platform[0]})
         if tech:
-            add("TECH_STACK", text=", ".join(tech))
+            add("TECH_STACK", text=", ".join(tech), conf=0.9,
+                verification="VERIFIED",
+                evidence="Fingerprints in homepage HTML"
+                         + (f"; footer credit: “{platform[2]}”" if platform else ""))
 
-        # Structured data gap
-        has_schema = bool(re.search(r'application/ld\+json', home, re.I)
-                          and re.search(r'"@type"', home))
-        add("NO_SCHEMA_MARKUP", num=0 if has_schema else 1)
+        # Structured data gap — a fact about the homepage HTML as served.
+        ld = re.search(r'application/ld\+json', home, re.I)
+        has_schema = bool(ld and re.search(r'"@type"', home))
+        add("NO_SCHEMA_MARKUP", num=0 if has_schema else 1, conf=0.85,
+            verification="VERIFIED",
+            evidence=("Homepage HTML contains JSON-LD with @type" if has_schema else
+                      "Homepage HTML contains no JSON-LD (application/ld+json) block"))
 
-        # Booking gap
-        add("NO_ONLINE_BOOKING", num=0 if self._any(home, BOOKING_HINTS) else 1)
+        # Booking gap: look at the homepage AND the contact/quote pages
+        # before saying anything; even then absence is only UNCERTAIN.
+        curl, chtml = await self._first_present(site, CONTACT_PATHS)
+        booking = self._match(home, BOOKING_HINTS) or self._match(chtml, BOOKING_HINTS)
+        if booking:
+            add("NO_ONLINE_BOOKING", num=0, conf=0.85, verification="VERIFIED",
+                evidence=f"Booking/scheduling hint found: …{booking}…")
+        else:
+            checked = site + (f" and {curl}" if curl else "")
+            add("NO_ONLINE_BOOKING", num=1, conf=0.5, verification="UNCERTAIN",
+                evidence=f"No booking widget or scheduling link on {checked}. "
+                         "Other pages, or a widget injected by script, were not checked.")
 
-        # Incumbent agency — the compounding signal
+        # Incumbent agency — the compounding signal. Platforms are excluded
+        # in detect_agency; they are recorded in TECH_STACK above.
         agency = self.detect_agency(home, domain)
         if agency:
-            add("INCUMBENT_AGENCY", text=agency[0], conf=agency[1], url=agency[2])
+            add("INCUMBENT_AGENCY", text=agency[0], conf=agency[1], url=agency[2],
+                verification="VERIFIED" if agency[1] >= 0.9 else "UNCERTAIN",
+                evidence=f"Footer credit: “{agency[3]}”")
 
-        # robots.txt → AI crawler policy
-        if self.wants("BLOCKS_AI_CRAWLERS"):
-            robots = (await self._get(f"{site}/robots.txt")).lower()
-            blocked = any(
-                re.search(rf"user-agent:\s*{re.escape(bot)}[\s\S]{{0,200}}?disallow:\s*/",
-                          robots)
-                for bot in AI_CRAWLERS
-            )
-            add("BLOCKS_AI_CRAWLERS", num=1 if blocked else 0,
-                url=f"{site}/robots.txt")
+        # robots.txt → AI-crawler and search-engine access
+        if self.wants("BLOCKS_AI_CRAWLERS") or self.wants("SEARCH_ENGINES_BLOCKED"):
+            rurl = f"{site}/robots.txt"
+            status, robots = await self._get_status(rurl)
+            if status == 0 or status >= 500:
+                for code in ("BLOCKS_AI_CRAWLERS", "SEARCH_ENGINES_BLOCKED"):
+                    add(code, num=None, conf=0.0, url=rurl, verification="UNAVAILABLE",
+                        evidence=f"robots.txt could not be fetched (status {status or 'no response'})")
+            else:
+                # A 404 robots.txt means no restrictions at all.
+                ai = [(b, ev) for b in AI_CRAWLERS
+                      for blocked, ev in [robots_full_block(robots, b)] if blocked]
+                add("BLOCKS_AI_CRAWLERS", num=1 if ai else 0, conf=0.95, url=rurl,
+                    verification="VERIFIED",
+                    text=", ".join(b for b, _ in ai),
+                    evidence=(f"robots.txt blocks {', '.join(b for b, _ in ai)} "
+                              f"from the whole site ({ai[0][1]})" if ai else
+                              f"robots.txt (HTTP {status}) does not block any AI crawler "
+                              "from the whole site"))
+                se = [(b, ev) for b in SEARCH_CRAWLERS
+                      for blocked, ev in [robots_full_block(robots, b)] if blocked]
+                add("SEARCH_ENGINES_BLOCKED", num=1 if se else 0, conf=0.95, url=rurl,
+                    verification="VERIFIED",
+                    text=", ".join(b for b, _ in se),
+                    evidence=(f"robots.txt blocks {', '.join(b for b, _ in se)} from the "
+                              f"whole site ({se[0][1]})" if se else
+                              f"robots.txt (HTTP {status}) lets Google and Bing crawl the site"))
 
-        # sitemap.xml → size + content freshness
+        # sitemap.xml → size + blog freshness
         if self.wants("SITE_PAGE_COUNT") or self.wants("BLOG_STALE"):
-            sm = await self._get(f"{site}/sitemap.xml")
-            if sm:
-                locs = re.findall(r"<loc>\s*([^<]+)\s*</loc>", sm)
-                if self.wants("SITE_PAGE_COUNT") and locs:
-                    add("SITE_PAGE_COUNT", num=len(locs), url=f"{site}/sitemap.xml")
-                if self.wants("BLOG_STALE"):
-                    dates = re.findall(r"<lastmod>\s*(\d{4}-\d{2}-\d{2})", sm)
-                    if dates:
-                        newest = max(dates)
-                        try:
-                            age = (datetime.now(timezone.utc).date()
-                                   - datetime.strptime(newest, "%Y-%m-%d").date()).days
-                            add("BLOG_STALE", num=age, text=f"newest content {newest}",
-                                url=f"{site}/sitemap.xml")
-                        except ValueError:
-                            pass
+            await self._sitemap_signals(site, add)
 
         # contact form — reaches the business without needing an email at all
         if self.wants("CONTACT_FORM_URL"):
             if re.search(r"(?is)<form\b", _strip_code(home)):
-                add("CONTACT_FORM_URL", text=site, url=site)
-            else:
-                curl, chtml = await self._first_present(site, CONTACT_PATHS)
-                if chtml and re.search(r"(?is)<form\b", _strip_code(chtml)):
-                    add("CONTACT_FORM_URL", text=curl, url=curl)
+                add("CONTACT_FORM_URL", text=site, url=site, conf=0.9,
+                    verification="VERIFIED", evidence="<form> element on the homepage")
+            elif chtml and re.search(r"(?is)<form\b", _strip_code(chtml)):
+                add("CONTACT_FORM_URL", text=curl, url=curl, conf=0.9,
+                    verification="VERIFIED", evidence=f"<form> element on {curl}")
 
         # careers page → hiring intent
         if self.wants("HIRING_ROLE"):
@@ -438,7 +608,10 @@ class ProfileCollector:
                     if len(roles) >= 3:
                         break
                 for r in roles:
-                    add("HIRING_ROLE", text=r, url=curl)
+                    add("HIRING_ROLE", text=r, url=curl, conf=0.6,
+                        verification="UNCERTAIN",
+                        evidence=f"Heading/link text on careers page matched a role "
+                                 f"pattern: “{r}” (may be a stale or generic listing)")
 
         # team page → people
         if self.wants("CONTACT_FOUND") or self.wants("DECISION_MAKER_TITLE"):
@@ -446,14 +619,87 @@ class ProfileCollector:
             if thtml:
                 for person in self.detect_people(thtml):
                     label = f"{person['first_name']} {person['last_name']}"
-                    add("CONTACT_FOUND",
-                        text=f"{label} — {person['title']}" if person["title"] else label,
-                        url=turl)
+                    shown = f"{label} — {person['title']}" if person["title"] else label
+                    ev = (f"Name in a heading on {turl} with role text nearby: “{shown}”. "
+                          "Scraped, not registry-confirmed.")
+                    add("CONTACT_FOUND", text=shown, url=turl, conf=0.6,
+                        verification="UNCERTAIN", evidence=ev)
                     if person["is_decision_maker"]:
-                        add("DECISION_MAKER_TITLE",
-                            text=f"{label} — {person['title']}", url=turl)
+                        add("DECISION_MAKER_TITLE", text=f"{label} — {person['title']}",
+                            url=turl, conf=0.6, verification="UNCERTAIN", evidence=ev)
 
         return obs
+
+    async def _sitemap_signals(self, site: str, add) -> None:
+        """SITE_PAGE_COUNT and BLOG_STALE from the sitemap.
+
+        Freshness is judged from BLOG/POST URLs only. The newest ``lastmod``
+        across the whole sitemap says nothing about a blog — a single page
+        edit makes an abandoned blog look active, and a site with no blog at
+        all must not be called a stale one.
+        """
+        smurl = f"{site}/sitemap.xml"
+        status, sm = await self._get_status(smurl)
+        if not sm:
+            for code in ("SITE_PAGE_COUNT", "BLOG_STALE"):
+                add(code, num=None, conf=0.0, url=smurl, verification="UNAVAILABLE",
+                    evidence=f"No readable sitemap.xml (HTTP {status or 'no response'})")
+            return
+
+        # (loc, lastmod) pairs, following one level of sitemap index.
+        def entries(xml: str) -> list[tuple[str, str]]:
+            return re.findall(
+                r"<loc>\s*([^<\s]+)\s*</loc>(?:\s*<lastmod>\s*(\d{4}-\d{2}-\d{2}))?", xml)
+
+        urls: list[tuple[str, str]] = []
+        post_urls: list[tuple[str, str]] = []
+        complete = True
+        if "<sitemapindex" in sm:
+            children = [loc for loc, _ in entries(sm)]
+            for child in children[:8]:
+                cxml = await self._get(child)
+                if not cxml:
+                    complete = False
+                    continue
+                rows = entries(cxml)
+                urls += rows
+                if re.search(r"(post|blog|news|article)[^/]*sitemap", child, re.I):
+                    post_urls += rows
+            if len(children) > 8:
+                complete = False
+        else:
+            urls = entries(sm)
+        post_urls += [(u, d) for u, d in urls if BLOG_URL_HINT.search(u)
+                      and (u, d) not in post_urls]
+
+        if urls:
+            add("SITE_PAGE_COUNT", num=len(urls), url=smurl, conf=0.9 if complete else 0.6,
+                verification="VERIFIED" if complete else "UNCERTAIN",
+                evidence=f"{len(urls)} URLs listed in the sitemap"
+                         + ("" if complete else " (some child sitemaps unread — partial count)"))
+
+        dated = [d for _, d in post_urls if d]
+        if not post_urls:
+            add("BLOG_STALE", num=None, conf=0.0, url=smurl, verification="UNAVAILABLE",
+                text="no blog found",
+                evidence="Sitemap lists no blog/news/post URLs — the site has no "
+                         "detectable blog, so it cannot be called stale")
+        elif not dated:
+            add("BLOG_STALE", num=None, conf=0.0, url=smurl, verification="UNAVAILABLE",
+                text="blog has no dates",
+                evidence=f"{len(post_urls)} blog URLs in the sitemap but none carry a lastmod date")
+        else:
+            newest = max(dated)
+            try:
+                age = (datetime.now(timezone.utc).date()
+                       - datetime.strptime(newest, "%Y-%m-%d").date()).days
+            except ValueError:
+                return
+            add("BLOG_STALE", num=1 if age > BLOG_STALE_DAYS else 0, conf=0.85,
+                url=smurl, verification="VERIFIED",
+                text=f"newest post {newest} ({age} days ago)",
+                evidence=f"Newest lastmod among {len(post_urls)} blog/post URLs is "
+                         f"{newest}; stale means > {BLOG_STALE_DAYS} days")
 
     async def _mark_checked(self, company_id: str):
         try:
@@ -473,7 +719,8 @@ class ProfileCollector:
             if not domain:
                 continue
             try:
-                obs = await self.profile_company(company["id"], domain)
+                obs = await self.profile_company(company["id"], domain,
+                                                 name=company.get("name") or "")
             except Exception as e:
                 logger.warning(f"profile failed for {domain}: {e}")
                 await self._mark_checked(company["id"])

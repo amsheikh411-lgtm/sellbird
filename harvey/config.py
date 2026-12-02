@@ -66,6 +66,13 @@ class ICPConfig(BaseModel):
     #   "Denver, CO": "39.7392,-104.9903,50"
     # Without one, listings providers can only match on the business name.
     geo_coordinates: dict[str, str] = {}
+    # What to SEARCH for, per discovery provider — kept apart from
+    # `industries`, which is the targeting strategy the writer and scorer use.
+    # A provider with a narrow vocabulary (OpenStreetMap only knows mapped
+    # trades) gets its own term list instead of the strategy being trimmed to
+    # fit it. Providers not listed here search `industries` as written.
+    #   discovery_terms: { osm: [roofing, plumbing, hvac, electrical] }
+    discovery_terms: dict[str, list[str]] = {}
 
 
 class EmailChannelConfig(BaseModel):

@@ -121,8 +121,12 @@ SIGNAL_CATALOG: list[dict] = [
     },
     {
         "code": "RUNNING_GOOGLE_ADS",
-        "label": "Running Google Ads",
-        "description": "Google Ads tag on the site — they are spending on acquisition TODAY. Strong budget signal.",
+        "label": "Google Ads tag installed",
+        "description": (
+            "A Google Ads conversion tag in the homepage HTML. Proves the business "
+            "has set up Google Ads; it does not prove a campaign is live today. "
+            "Absence is only UNCERTAIN — tags loaded through Tag Manager are invisible."
+        ),
         "category": "profile",
         "value_type": "bool",
         "collector": "profile",
@@ -131,8 +135,11 @@ SIGNAL_CATALOG: list[dict] = [
     },
     {
         "code": "RUNNING_META_ADS",
-        "label": "Running Meta/Facebook Ads",
-        "description": "Meta Pixel on the site — actively spending on paid social.",
+        "label": "Meta pixel installed",
+        "description": (
+            "A Meta (Facebook) pixel in the homepage HTML. Shows they track for "
+            "paid social; it does not prove ads are running today."
+        ),
         "category": "profile",
         "value_type": "bool",
         "collector": "profile",
@@ -182,9 +189,13 @@ SIGNAL_CATALOG: list[dict] = [
     {
         "code": "BLOG_STALE",
         "label": "Content gone stale",
-        "description": "No new content in a long time — content marketing started and abandoned.",
+        "description": (
+            "The site has a blog, and its newest post is more than 180 days old — "
+            "content marketing started and abandoned. Judged from blog/post URLs "
+            "only; a site with no blog is UNAVAILABLE, never stale."
+        ),
         "category": "profile",
-        "value_type": "num",
+        "value_type": "bool",
         "collector": "profile",
         "cost_note": "free (sitemap.xml)",
         "confidence_floor": 0.0,
@@ -193,6 +204,20 @@ SIGNAL_CATALOG: list[dict] = [
         "code": "BLOCKS_AI_CRAWLERS",
         "label": "Blocks AI crawlers",
         "description": "robots.txt blocks AI crawlers — they'll be invisible in AI search answers.",
+        "category": "profile",
+        "value_type": "bool",
+        "collector": "profile",
+        "cost_note": "free (robots.txt)",
+        "confidence_floor": 0.0,
+    },
+    {
+        "code": "SEARCH_ENGINES_BLOCKED",
+        "label": "Blocks search engines",
+        "description": (
+            "robots.txt blocks Googlebot or Bingbot from the whole site (often a "
+            "leftover 'discourage search engines' setting). The site cannot rank — "
+            "a concrete, checkable fix."
+        ),
         "category": "profile",
         "value_type": "bool",
         "collector": "profile",

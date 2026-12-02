@@ -413,7 +413,21 @@ MIGRATIONS: list[str] = [
     -- so one subscription's budget never consumes the other's.
     ALTER TABLE usage_log ADD COLUMN codex_calls INTEGER DEFAULT 0;
     """,
+    # ── v12: every observation says how sure it is, and why ──
+    """
+    -- verification: VERIFIED (directly observed, evidence attached),
+    -- UNCERTAIN (inferred, e.g. "not found on the pages we checked"), or
+    -- UNAVAILABLE (could not be checked). An UNAVAILABLE row never counts as
+    -- a positive signal: missing information is not a finding.
+    -- evidence: the matched snippet or the reasoning behind the value.
+    -- Rows written before this migration carry '' and are treated as
+    -- unclassified (re-profile to classify them).
+    ALTER TABLE observations ADD COLUMN verification TEXT DEFAULT '';
+    ALTER TABLE observations ADD COLUMN evidence TEXT DEFAULT '';
+    """,
 ]
+
+VERIFICATION_STATES = ("VERIFIED", "UNCERTAIN", "UNAVAILABLE")
 
 BRAIN_PROVIDERS = ("claude", "codex")
 _USAGE_LOG_COLUMN = {"claude": "claude_calls", "codex": "codex_calls"}
@@ -1072,6 +1086,9 @@ class StateManager:
                 r.get("value_text", ""), float(r.get("confidence", 1.0)),
                 r.get("evidence_url", ""), r.get("observed_at"),
                 r.get("run_id", run_id),
+                r.get("verification", "") if r.get("verification", "")
+                in VERIFICATION_STATES else "",
+                (r.get("evidence") or "")[:500],
             )
             for r in rows
         ]
@@ -1080,9 +1097,9 @@ class StateManager:
                 """INSERT INTO observations
                        (id, company_id, prospect_id, signal_code, collector,
                         value_num, value_text, confidence, evidence_url,
-                        observed_at, run_id)
+                        observed_at, run_id, verification, evidence)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?,
-                           COALESCE(?, CURRENT_TIMESTAMP), ?)""",
+                           COALESCE(?, CURRENT_TIMESTAMP), ?, ?, ?)""",
                 payload,
             )
             await db.commit()
@@ -1141,7 +1158,9 @@ class StateManager:
          AND newest.t = o.observed_at
     ),
     positive AS (
-        SELECT * FROM latest WHERE value_num IS NULL OR value_num != 0
+        SELECT * FROM latest
+        WHERE (value_num IS NULL OR value_num != 0)
+          AND COALESCE(verification, '') != 'UNAVAILABLE'
     )
     """
 
